@@ -1,0 +1,8 @@
+{
+  "name": "TaskVibe - Smart Task Management & PRD Architect",
+  "description": "Smart task management web app powered by Gemini AI that extracts, classifies, and schedules tasks from unstructured text, featuring PRD architectural view and live sandbox.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
