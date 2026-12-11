@@ -3,6 +3,8 @@ import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { createRateLimiter } from './server/rateLimit';
+import { simulateRuleExtraction } from './server/ruleExtraction';
 
 dotenv.config();
 
@@ -10,9 +12,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json());
+app.use(express.json({ limit: '32kb' }));
+
+// Protects the Gemini quota: 20 extractions per minute per client address
+const allowRequest = createRateLimiter(20, 60_000);
 
 // System instruction string for Gemini 3.6 Flash
 export const SYSTEM_INSTRUCTION = `# SYSTEM_PROMPT_VERSION_1.0 (TASKVIBE ARCHITECT)
@@ -123,6 +128,9 @@ app.get('/api/health', (req, res) => {
 
 // Extract tasks API endpoint
 app.post('/api/extract-tasks', async (req, res) => {
+  if (!allowRequest(req.ip ?? 'unknown')) {
+    return res.status(429).json({ error: 'Muitas requisições. Tente novamente em um minuto.' });
+  }
   const startTime = Date.now();
   try {
     const { text } = req.body;
@@ -183,90 +191,16 @@ app.post('/api/extract-tasks', async (req, res) => {
     const fallbackTasks = simulateRuleExtraction(req.body?.text || '');
     return res.json({
       tasks: fallbackTasks,
-      rawAnalysisSummary: `Aviso: Falha temporária na chamada de IA (${error.message || 'Erro desconhecido'}). Ativado parser estruturado de salvaguarda.`,
+      rawAnalysisSummary: `Aviso: Falha temporária na chamada de IA. Ativado parser estruturado de salvaguarda.`,
       metrics: {
         latencyMs: Date.now() - startTime,
         tokens: 0,
         confidence: 0.8,
         isSimulated: true,
-        error: error.message,
       },
     });
   }
 });
-
-// Basic heuristic parsing fallback for offline/missing key preview fallback
-function simulateRuleExtraction(text: string) {
-  const sentences = text.split(/[,;\n.]+/).map((s) => s.trim()).filter((s) => s.length > 3);
-  const tasks = [];
-
-  for (const sentence of sentences) {
-    let deadlineText = 'Sem prazo';
-    let priority = 'Média';
-    let category = 'Geral';
-    let hasExternalIntent = false;
-    let externalIntentDescription = '';
-
-    const lower = sentence.toLowerCase();
-
-    // Check deadlines
-    if (lower.includes('amanhã')) {
-      deadlineText = 'Amanhã';
-    } else if (lower.includes('hoje')) {
-      deadlineText = 'Hoje à noite';
-    } else if (lower.includes('semana que vem') || lower.includes('próxima semana')) {
-      deadlineText = 'Sem prazo (semana que vem)';
-    }
-
-    // Check priorities
-    if (lower.includes('urgente') || lower.includes('hoje') || lower.includes('apagar')) {
-      priority = 'Alta';
-    } else if (lower.includes('algum momento') || lower.includes('quando der')) {
-      priority = 'Baixa';
-    }
-
-    // Check categories & external intents
-    if (lower.includes('comprar') || lower.includes('leite') || lower.includes('supermercado')) {
-      category = 'Pessoal';
-    } else if (lower.includes('reunião') || lower.includes('dev') || lower.includes('header') || lower.includes('bug')) {
-      category = 'Trabalho';
-    } else if (lower.includes('apagar') || lower.includes('logs') || lower.includes('deletar') || lower.includes('email') || lower.includes('e-mail')) {
-      category = 'DevOps/Infra';
-      hasExternalIntent = true;
-      externalIntentDescription = sentence.includes('logs')
-        ? 'Exclusão de registros/logs de servidor (Ação destrutiva)'
-        : 'Envio de mensagem/e-mail externo';
-    }
-
-    tasks.push({
-      title: sentence.charAt(0).toUpperCase() + sentence.slice(1),
-      description: 'Extraído automaticamente do texto fornecido',
-      priority,
-      category,
-      deadlineText,
-      deadlineISO: null,
-      estimatedMinutes: 30,
-      hasExternalIntent,
-      externalIntentDescription: hasExternalIntent ? externalIntentDescription : undefined,
-      tags: [category, priority],
-    });
-  }
-
-  return tasks.length > 0
-    ? tasks
-    : [
-        {
-          title: text.slice(0, 40) + '...',
-          description: text,
-          priority: 'Média',
-          category: 'Geral',
-          deadlineText: 'Sem prazo',
-          deadlineISO: null,
-          hasExternalIntent: false,
-          tags: ['Geral'],
-        },
-      ];
-}
 
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
